@@ -1,0 +1,637 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Timber Rush</title>
+  <link rel="icon" href="https://raw.githubusercontent.com/Emilj00/game-for-school/main/icon.png">
+
+  <style>
+    html,
+    body {
+      margin: 0;
+      height: 100%;
+      overflow: hidden;
+      background: #000;
+    }
+
+    #canvas {
+      display: block;
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      outline: none;
+    }
+
+    #bar {
+      position: fixed;
+      left: 0;
+      bottom: 0;
+      height: 3px;
+      width: 0;
+      background: #ffcf3f;
+      transition: width 0.15s;
+    }
+
+    #message {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #888;
+      font: 14px monospace;
+      pointer-events: none;
+    }
+
+    #restart {
+      position: fixed;
+      top: 8px;
+      right: 8px;
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      font: 18px/28px sans-serif;
+      color: #fff;
+      background: #000;
+      border: 1px solid #444;
+      border-radius: 4px;
+      cursor: pointer;
+      opacity: 0.25;
+      transition: opacity 0.2s;
+    }
+
+    #restart:hover {
+      opacity: 0.9;
+    }
+  </style>
+</head>
+
+<body>
+
+  <canvas id="canvas" tabindex="0"></canvas>
+  <div id="bar"></div>
+  <div id="message"></div>
+  <button id="restart" title="Restart">&#x21bb;</button>
+
+  <script>
+    "use strict";
+
+    const REPO = "Emilj00/game-for-school";
+    const BRANCH = "main";
+
+    const RAW = `https://raw.githubusercontent.com/${REPO}`;
+    const API = `https://api.github.com/repos/${REPO}`;
+
+    const DB_NAME = "timber-rush";
+    const STORE = "game";
+    const KEY = "bundle";
+
+    const TYPES = {
+      wasm: "application/wasm",
+      js: "text/javascript",
+      png: "image/png"
+    };
+
+    const bar = document.getElementById("bar");
+    const message = document.getElementById("message");
+
+    document.getElementById("restart").onclick = () => {
+      location.reload();
+    };
+
+    function openDb() {
+      return new Promise((resolve, reject) => {
+        const request = indexedDB.open(DB_NAME, 1);
+
+        request.onupgradeneeded = () => {
+          if (!request.result.objectStoreNames.contains(STORE)) {
+            request.result.createObjectStore(STORE);
+          }
+        };
+
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+    }
+
+    async function dbGet() {
+      const db = await openDb();
+
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE, "readonly");
+        const request = tx.objectStore(STORE).get(KEY);
+
+        request.onsuccess = () => resolve(request.result || null);
+        request.onerror = () => reject(request.error);
+
+        tx.oncomplete = () => db.close();
+        tx.onabort = () => db.close();
+      });
+    }
+
+    async function dbPut(value) {
+      const db = await openDb();
+
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE, "readwrite");
+
+        tx.objectStore(STORE).put(value, KEY);
+
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+
+        tx.onerror = () => {
+          db.close();
+          reject(tx.error);
+        };
+
+        tx.onabort = () => {
+          db.close();
+          reject(tx.error);
+        };
+      });
+    }
+
+    async function fetchJson(url) {
+      const response = await fetch(url, {
+        cache: "no-store"
+      });
+
+      if (!response.ok) {
+        throw new Error(`${response.status} ${url}`);
+      }
+
+      return response.json();
+    }
+
+    async function latestRelease() {
+      const stamp = Date.now();
+
+      let ref = BRANCH;
+
+      try {
+        const commit = await fetchJson(
+          `${API}/commits/${BRANCH}?t=${stamp}`
+        );
+
+        if (commit.sha) {
+          ref = commit.sha;
+        }
+
+        console.log("[Timber Rush] Latest commit:", ref);
+
+      } catch (error) {
+        console.warn(
+          "[Timber Rush] GitHub API unavailable, using main:",
+          error
+        );
+      }
+
+      const info = await fetchJson(
+        `${RAW}/${ref}/version.json?t=${stamp}`
+      );
+
+      if (
+        !info.version ||
+        !info.sha256 ||
+        !info.file
+      ) {
+        throw new Error("Invalid version.json.");
+      }
+
+      const url =
+        `${RAW}/${ref}/${info.file}?t=${stamp}`;
+
+      console.log("[Timber Rush] Latest version:", info.version);
+      console.log("[Timber Rush] Bundle URL:", url);
+
+      return { info, url, ref };
+    }
+
+    async function download(url, size) {
+      const response = await fetch(url, {
+        cache: "no-store"
+      });
+
+      if (!response.ok) {
+        throw new Error(
+          `Download failed (${response.status}).`
+        );
+      }
+
+      const total =
+        Number(size) ||
+        Number(response.headers.get("Content-Length")) ||
+        0;
+
+      if (!response.body) {
+        return response.blob();
+      }
+
+      const reader = response.body.getReader();
+      const chunks = [];
+
+      let received = 0;
+
+      for (; ;) {
+        const { done, value } = await reader.read();
+
+        if (done) break;
+
+        chunks.push(value);
+        received += value.length;
+
+        if (total) {
+          const progress = Math.min(received / total, 1);
+
+          bar.style.width = `${progress * 100}%`;
+
+          message.textContent =
+            `Downloading game... ${Math.floor(progress * 100)}%`;
+        } else {
+          message.textContent =
+            `Downloading game... ${(received / 1048576).toFixed(1)} MB`;
+        }
+      }
+
+      return new Blob(chunks);
+    }
+
+    async function sha256(blob) {
+      if (!(window.crypto && crypto.subtle)) {
+        return null;
+      }
+
+      const digest = await crypto.subtle.digest(
+        "SHA-256",
+        await blob.arrayBuffer()
+      );
+
+      return Array.from(
+        new Uint8Array(digest),
+        (b) => b.toString(16).padStart(2, "0")
+      ).join("");
+    }
+
+    async function getGame() {
+      let cached = null;
+
+      message.textContent = "Checking for updates...";
+
+      try {
+        cached = await dbGet();
+
+        if (cached) {
+          console.log(
+            "[Timber Rush] Cached version:",
+            cached.version
+          );
+        }
+
+      } catch (error) {
+        console.warn(
+          "[Timber Rush] Could not read cache:",
+          error
+        );
+      }
+
+      let release;
+
+      try {
+        release = await latestRelease();
+
+      } catch (error) {
+        console.error(
+          "[Timber Rush] Update check failed:",
+          error
+        );
+
+        if (cached) {
+          console.warn(
+            "[Timber Rush] Using offline version:",
+            cached.version
+          );
+
+          return cached;
+        }
+
+        throw new Error("Could not download the game.");
+      }
+
+      const info = release.info;
+
+      if (
+        cached &&
+        cached.blob &&
+        cached.version === info.version &&
+        cached.sha256 === info.sha256
+      ) {
+        console.log(
+          "[Timber Rush] Game is up to date:",
+          info.version
+        );
+
+        return cached;
+      }
+
+      console.log(
+        "[Timber Rush] Updating:",
+        cached?.version || "not installed",
+        "->",
+        info.version
+      );
+
+      message.textContent = `Downloading ${info.version}...`;
+
+      const blob = await download(
+        release.url,
+        info.size
+      );
+
+      message.textContent = "Verifying download...";
+
+      const hash = await sha256(blob);
+
+      if (
+        hash &&
+        hash.toLowerCase() !== info.sha256.toLowerCase()
+      ) {
+        console.error("[Timber Rush] Hash mismatch:", {
+          expected: info.sha256,
+          received: hash
+        });
+
+        throw new Error(
+          "The download is damaged, press restart."
+        );
+      }
+
+      const game = {
+        version: info.version,
+        sha256: info.sha256,
+        blob
+      };
+
+      try {
+        await dbPut(game);
+
+        console.log(
+          "[Timber Rush] Saved version:",
+          game.version
+        );
+
+        if (navigator.storage && navigator.storage.persist) {
+          navigator.storage.persist().catch(() => { });
+        }
+
+      } catch (error) {
+        console.warn(
+          "[Timber Rush] Could not keep the game in the browser:",
+          error
+        );
+      }
+
+      return game;
+    }
+
+    async function unpack(blob) {
+      const stream = blob.stream().pipeThrough(
+        new DecompressionStream("gzip")
+      );
+
+      const buffer = await new Response(stream).arrayBuffer();
+      const bytes = new Uint8Array(buffer);
+
+      if (
+        new TextDecoder().decode(bytes.subarray(0, 4)) !== "TRB1"
+      ) {
+        throw new Error("Unknown game file.");
+      }
+
+      const length = new DataView(buffer).getUint32(4, true);
+
+      const header = JSON.parse(
+        new TextDecoder().decode(
+          bytes.subarray(8, 8 + length)
+        )
+      );
+
+      const start = 8 + length;
+      const files = new Map();
+
+      for (const file of header.files) {
+        const type =
+          TYPES[file.name.split(".").pop()] ||
+          "application/octet-stream";
+
+        files.set(
+          file.name,
+          new Blob(
+            [
+              bytes.subarray(
+                start + file.offset,
+                start + file.offset + file.size
+              )
+            ],
+            { type }
+          )
+        );
+      }
+
+      return {
+        config: header.config,
+        files
+      };
+    }
+
+    function serveFrom(files) {
+      const urls = new Map();
+
+      const nameOf = (url) =>
+        new URL(url, location.href)
+          .pathname
+          .split("/")
+          .pop();
+
+      const urlOf = (name) => {
+        if (!files.has(name)) {
+          throw new Error(`Missing game file: ${name}`);
+        }
+
+        if (!urls.has(name)) {
+          urls.set(
+            name,
+            URL.createObjectURL(files.get(name))
+          );
+        }
+
+        return urls.get(name);
+      };
+
+      const realFetch = window.fetch.bind(window);
+
+      window.fetch = (input, init) => {
+        const name = nameOf(
+          typeof input === "string" || input instanceof URL
+            ? input
+            : input.url
+        );
+
+        const file = files.get(name);
+
+        if (!file) {
+          return realFetch(input, init);
+        }
+
+        return Promise.resolve(
+          new Response(file, {
+            status: 200,
+            headers: {
+              "Content-Type": file.type,
+              "Content-Length": String(file.size)
+            }
+          })
+        );
+      };
+
+      if (window.AudioWorklet) {
+        const addModule = AudioWorklet.prototype.addModule;
+
+        AudioWorklet.prototype.addModule = function (url, options) {
+          const name = nameOf(url);
+
+          return addModule.call(
+            this,
+            files.has(name) ? urlOf(name) : url,
+            options
+          );
+        };
+      }
+
+      return urlOf;
+    }
+
+    function keepAudioAwake() {
+      const Base =
+        window.AudioContext ||
+        window.webkitAudioContext;
+
+      if (!Base) return;
+
+      const contexts = [];
+
+      const Tracked = class extends Base {
+        constructor(options) {
+          super(options);
+          contexts.push(this);
+        }
+      };
+
+      window.AudioContext = Tracked;
+      window.webkitAudioContext = Tracked;
+
+      const wake = () => {
+        for (const context of contexts) {
+          if (
+            context.state !== "running" &&
+            context.state !== "closed"
+          ) {
+            context.resume().catch(() => { });
+          }
+        }
+      };
+
+      for (const name of [
+        "pointerdown",
+        "mousedown",
+        "keydown",
+        "touchend"
+      ]) {
+        window.addEventListener(name, wake, true);
+      }
+
+      document.addEventListener(
+        "visibilitychange",
+        () => {
+          if (!document.hidden) wake();
+        }
+      );
+    }
+
+    function loadScript(src) {
+      return new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+
+        script.src = src;
+        script.onload = resolve;
+
+        script.onerror = () => {
+          reject(new Error("Could not start the game."));
+        };
+
+        document.head.appendChild(script);
+      });
+    }
+
+    async function start() {
+      if (
+        !window.DecompressionStream ||
+        !window.indexedDB
+      ) {
+        throw new Error(
+          "This browser is too old for the game."
+        );
+      }
+
+      const game = await getGame();
+
+      message.textContent = "Loading game...";
+
+      console.log(
+        "[Timber Rush] Starting version:",
+        game.version
+      );
+
+      const { config, files } = await unpack(game.blob);
+
+      const urlOf = serveFrom(files);
+
+      keepAudioAwake();
+
+      await loadScript(urlOf("index.js"));
+
+      if (!Engine.isWebGLAvailable()) {
+        throw new Error(
+          "This browser does not support WebGL."
+        );
+      }
+
+      config.ensureCrossOriginIsolationHeaders = false;
+      config.serviceWorker = "";
+
+      bar.remove();
+      message.textContent = "";
+
+      document.getElementById("canvas").focus();
+
+      await new Engine(config).startGame({});
+    }
+
+    start().catch((error) => {
+      console.error("[Timber Rush]", error);
+
+      bar.remove();
+
+      message.textContent =
+        error.message || String(error);
+    });
+  </script>
+
+</body>
+
+</html>
